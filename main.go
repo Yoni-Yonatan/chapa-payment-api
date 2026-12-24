@@ -8,6 +8,7 @@ import (
 
 func main() {
 	cfg := loadConfig()
+	cfg.logConfigSummary()
 
 	// The payment store writes to a JSON file next to the program.
 	store, err := NewStore("payments.json")
