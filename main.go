@@ -9,8 +9,20 @@ import (
 func main() {
 	cfg := loadConfig()
 
+	// The payment store writes to a JSON file next to the program.
+	store, err := NewStore("payments.json")
+	if err != nil {
+		log.Fatalf("could not open payments file: %v", err)
+	}
+
+	app := &application{
+		cfg:   cfg,
+		store: store,
+		chapa: NewChapaClient(cfg.ChapaSecretKey),
+	}
+
 	mux := http.NewServeMux()
-	registerRoutes(mux)
+	app.registerRoutes(mux)
 
 	addr := ":" + cfg.Port
 	log.Printf("chapa-payment-api listening on http://localhost:%s", cfg.Port)
@@ -20,9 +32,9 @@ func main() {
 }
 
 // registerRoutes is the single place where we attach all URL paths.
-// Later steps add the payment and webhook routes here.
-func registerRoutes(mux *http.ServeMux) {
+func (a *application) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /health", handleHealth)
+	mux.HandleFunc("POST /payments/initialize", a.handleInitialize)
 }
 
 // handleHealth is a tiny liveness check so we can confirm the server is up.
