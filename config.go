@@ -92,11 +92,15 @@ func describeSecretKey(key string) string {
 	switch {
 	case key == "":
 		return "is MISSING (set CHAPA_SECRET_KEY in .env)"
-	case strings.HasPrefix(key, "CHAPUBK"):
-		return "looks like a PUBLIC key (CHAPUBK...). You need the SECRET key (CHASECK...)"
+	case strings.HasPrefix(key, "CHAPA_TEST_"):
+		return fmt.Sprintf("looks OK for v2 test mode (CHAPA_TEST_..., %d characters)", len(key))
+	case strings.HasPrefix(key, "CHAPA_LIVE_"):
+		return "is a v2 LIVE key, but this project runs in test mode. Use a CHAPA_TEST_... key"
 	case strings.HasPrefix(key, "CHASECK"):
-		return fmt.Sprintf("looks OK (CHASECK..., %d characters)", len(key))
+		return "is a Chapa v1 secret key (CHASECK...). API v2 needs a CHAPA_TEST_... key"
+	case strings.HasPrefix(key, "CHAPUBK"):
+		return "is a public key (CHAPUBK...). You need the v2 private key (CHAPA_TEST_...)"
 	default:
-		return "has an unexpected format; copy it again from Dashboard > Settings > API Keys"
+		return "has an unexpected format; API v2 keys start with CHAPA_TEST_ (or CHAPA_LIVE_)"
 	}
 }

@@ -28,7 +28,7 @@ func newTestApp(t *testing.T, chapaHandler http.HandlerFunc) (*application, *Sto
 		cfg:   Config{ChapaWebhookSecret: "test-secret"},
 		store: store,
 		chapa: &ChapaClient{
-			secretKey: "CHASECK_TEST-xxx",
+			secretKey: "CHAPA_TEST_fake-for-tests",
 			baseURL:   fakeChapa.URL, // <-- point the client at the fake server
 			http:      fakeChapa.Client(),
 		},
