@@ -122,6 +122,19 @@ func (a *application) handleInitialize(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleGetPayment implements GET /payments/{reference}.
+// It returns the LOCAL status we stored; it does not call Chapa.
+func (a *application) handleGetPayment(w http.ResponseWriter, r *http.Request) {
+	reference := r.PathValue("reference")
+
+	payment, ok := a.store.Get(reference)
+	if !ok {
+		writeError(w, http.StatusNotFound, "payment not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, payment)
+}
+
 // validate checks the input before we ever talk to Chapa.
 func (r *initializeRequest) validate() error {
 	if r.Amount < 100 {
