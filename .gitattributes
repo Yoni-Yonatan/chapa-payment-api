@@ -1,0 +1,6 @@
+# Keep Go and text files as LF in the repo so `gofmt` stays happy on every OS.
+* text=auto
+*.go text eol=lf
+*.md text eol=lf
+go.mod text eol=lf
+go.sum text eol=lf

@@ -1,0 +1,10 @@
+# Secrets — never commit these
+.env
+
+# Local data file (runtime state)
+payments.json
+*.tmp
+
+# Compiled binary
+chapa-payment-api
+chapa-payment-api.exe
