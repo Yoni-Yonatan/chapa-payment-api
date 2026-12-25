@@ -8,6 +8,7 @@ import (
 
 func main() {
 	cfg := loadConfig()
+	cfg.logConfigSummary()
 
 	// The payment store writes to a JSON file next to the program.
 	store, err := NewStore("payments.json")
@@ -36,6 +37,7 @@ func (a *application) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /health", handleHealth)
 	mux.HandleFunc("POST /payments/initialize", a.handleInitialize)
 	mux.HandleFunc("GET /payments/{reference}", a.handleGetPayment)
+	mux.HandleFunc("POST /payments/{reference}/verify", a.handleVerifyPayment)
 	mux.HandleFunc("POST /webhooks/chapa", a.handleChapaWebhook)
 }
 

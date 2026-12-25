@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -133,6 +134,81 @@ func (a *application) handleGetPayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, payment)
+}
+
+// verifyResponse is the body of POST /payments/{reference}/verify: our stored
+// record, flattened, plus what Chapa said and whether our copy changed.
+type verifyResponse struct {
+	Payment
+	ChapaStatus string `json:"chapa_status"`
+	Changed     bool   `json:"changed"`
+}
+
+// handleVerifyPayment implements POST /payments/{reference}/verify.
+//
+// This is what stops a payment being stuck on "pending" forever when there is
+// no webhook configured: we ask Chapa for the CURRENT state, store it, and
+// return the updated record. Chapa is the source of truth; our copy is just a
+// cache of it.
+//
+// The currency must match, and the amount must be ours, before we accept any
+// status. "Ours" means either an exact match or Chapa's amount minus its
+// service fee, because Chapa can add that fee on top (100 recorded can come
+// back as amount 103, service_fee 3). Everything else is refused, so a
+// mismatched or mixed-up reference can never mark the wrong payment as paid.
+func (a *application) handleVerifyPayment(w http.ResponseWriter, r *http.Request) {
+	reference := r.PathValue("reference")
+
+	payment, ok := a.store.Get(reference)
+	if !ok {
+		writeError(w, http.StatusNotFound, "payment not found")
+		return
+	}
+
+	verified, err := a.chapa.Verify(r.Context(), payment.Reference)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "chapa verify failed: "+err.Error())
+		return
+	}
+
+	// Log what Chapa actually said so a mismatch is diagnosable from the logs
+	// alone. Money fields and our own reference only - no keys, no customer data.
+	logVerification(payment.Reference, verified)
+
+	if !strings.EqualFold(verified.Currency, payment.Currency) {
+		log.Printf("chapa verify: CURRENCY MISMATCH reference=%s recorded=%s verified=%s",
+			payment.Reference, payment.Currency, verified.Currency)
+		writeError(w, http.StatusConflict, fmt.Sprintf(
+			"currency mismatch: chapa says %s, we recorded %s",
+			verified.Currency, payment.Currency))
+		return
+	}
+
+	// Accept an exact match, or Chapa's amount with its service fee removed.
+	// Everything else is a genuine mismatch.
+	if !amountMatches(payment.Amount, *verified) {
+		log.Printf("chapa verify: AMOUNT MISMATCH reference=%s recorded=%d verified_amount=%d service_fee=%d net=%d",
+			payment.Reference, payment.Amount,
+			verified.Amount, verified.ServiceFee, verified.Amount-verified.ServiceFee)
+		writeError(w, http.StatusConflict, fmt.Sprintf(
+			"amount mismatch: chapa says %d (service_fee %d, net %d), we recorded %d",
+			verified.Amount, verified.ServiceFee, verified.Amount-verified.ServiceFee, payment.Amount))
+		return
+	}
+
+	newStatus := localStatusFromChapa(verified.Status)
+	changed, err := a.store.SetStatus(payment.Reference, newStatus)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update payment")
+		return
+	}
+
+	updated, _ := a.store.Get(payment.Reference)
+	writeJSON(w, http.StatusOK, verifyResponse{
+		Payment:     updated,
+		ChapaStatus: verified.Status,
+		Changed:     changed,
+	})
 }
 
 // validate checks the input before we ever talk to Chapa.

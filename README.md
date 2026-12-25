@@ -17,8 +17,9 @@ Endpoints:
 
 1. Your app calls `POST /payments/initialize`. We validate the input, create a
    unique reference with `crypto/rand`, save the payment as `pending`, and call
-   Chapa `POST /v2/payments/hosted`. We return the `checkout_url` and the
-   `reference`.
+   Chapa `POST /v2/payments/hosted` with the header
+   `Idempotency-Key: <reference>` (v2 requires it), and we return the
+   `checkout_url` and the `reference`.
 2. You redirect the customer to `checkout_url` to pay on Chapa's page.
 3. Chapa calls `POST /webhooks/chapa`. We check the HMAC-SHA256 signature on the
    **raw body**, then call Chapa `GET /v2/payments/{reference}/verify` and check
@@ -41,11 +42,14 @@ Then open `.env` and fill in your values (**never commit this file**):
 
 ```
 PORT=3000
-CHAPA_SECRET_KEY=CHASECK_TEST-...
+CHAPA_SECRET_KEY=CHAPA_TEST_...
 CHAPA_WEBHOOK_SECRET=some-long-random-string
 ```
 
-- `CHAPA_SECRET_KEY` — Dashboard → **Settings → API Keys** (test mode private key).
+- `CHAPA_SECRET_KEY` — Dashboard → **Settings → API Keys** (test mode **private**
+  key). API **v2** test keys start with `CHAPA_TEST_...` and live keys with
+  `CHAPA_LIVE_...`. Old **v1** keys such as `CHASECK_TEST-...` do **not** work —
+  Chapa replies `401 UNAUTHORIZED`.
 - `CHAPA_WEBHOOK_SECRET` — any random string **you** invent. Paste the same value
   in the Chapa dashboard (Settings → Webhooks) so Chapa signs requests with it.
   Generate one with: `openssl rand -hex 32`.

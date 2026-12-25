@@ -5,6 +5,6 @@
 payments.json
 *.tmp
 
-# Compiled binary
+# Compiled binaries (any .exe, plus the bare binary name)
+*.exe
 chapa-payment-api
-chapa-payment-api.exe

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"fmt"
+	"log"
 	"os"
 	"strings"
 )
@@ -15,15 +17,12 @@ type Config struct {
 	ChapaWebhookSecret string // secret we share with Chapa to sign webhooks
 }
 
-// loadConfig reads ".env" (if present) and then the environment.
-func loadConfig() Config {
-	loadDotEnv(".env")
-
-	return Config{
-		Port:               getenvDefault("PORT", "3000"),
-		ChapaSecretKey:     os.Getenv("CHAPA_SECRET_KEY"),
-		ChapaWebhookSecret: os.Getenv("CHAPA_WEBHOOK_SECRET"),
+// GetEnvDefault returns the environment value for key, or fallback if empty.
+func GetEnvDefault(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
 	}
+	return fallback
 }
 
 // loadDotEnv parses a simple ".env" file: one KEY=VALUE per line.
@@ -64,10 +63,44 @@ func loadDotEnv(path string) {
 	}
 }
 
-// getenvDefault returns the environment value for key, or fallback if empty.
-func getenvDefault(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
+// loadConfig reads environment variables. Environment values take precedence;
+// falling back to defaults. A local ".env" file is optional (not required).
+func loadConfig() Config {
+	loadDotEnv(".env")
+
+	return Config{
+		Port:               GetEnvDefault("PORT", "3000"),
+		ChapaSecretKey:     os.Getenv("CHAPA_SECRET_KEY"),
+		ChapaWebhookSecret: os.Getenv("CHAPA_WEBHOOK_SECRET"),
 	}
-	return fallback
+}
+
+// logConfigSummary prints safe, NON-SECRET information about the loaded
+// configuration. It never prints the keys themselves, but it makes a missing
+// or wrong-looking key obvious at startup (a common cause of Chapa 401s).
+func (c Config) logConfigSummary() {
+	log.Printf("config: PORT=%s", c.Port)
+	log.Printf("config: CHAPA_SECRET_KEY %s", describeSecretKey(c.ChapaSecretKey))
+	if c.ChapaWebhookSecret == "" {
+		log.Printf("config: WARNING CHAPA_WEBHOOK_SECRET is empty; every webhook will fail the signature check")
+	}
+	log.Printf("config: NOTE .env is read once at startup - restart the server after changing it")
+}
+
+// describeSecretKey returns a masked description of a Chapa key (never the key).
+func describeSecretKey(key string) string {
+	switch {
+	case key == "":
+		return "is MISSING (set CHAPA_SECRET_KEY in .env)"
+	case strings.HasPrefix(key, "CHAPA_TEST_"):
+		return fmt.Sprintf("looks OK for v2 test mode (CHAPA_TEST_..., %d characters)", len(key))
+	case strings.HasPrefix(key, "CHAPA_LIVE_"):
+		return "is a v2 LIVE key, but this project runs in test mode. Use a CHAPA_TEST_... key"
+	case strings.HasPrefix(key, "CHASECK"):
+		return "is a Chapa v1 secret key (CHASECK...). API v2 needs a CHAPA_TEST_... key"
+	case strings.HasPrefix(key, "CHAPUBK"):
+		return "is a public key (CHAPUBK...). You need the v2 private key (CHAPA_TEST_...)"
+	default:
+		return "has an unexpected format; API v2 keys start with CHAPA_TEST_ (or CHAPA_LIVE_)"
+	}
 }
