@@ -135,6 +135,61 @@ func (a *application) handleGetPayment(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, payment)
 }
 
+// verifyResponse is the body of POST /payments/{reference}/verify: our stored
+// record, flattened, plus what Chapa said and whether our copy changed.
+type verifyResponse struct {
+	Payment
+	ChapaStatus string `json:"chapa_status"`
+	Changed     bool   `json:"changed"`
+}
+
+// handleVerifyPayment implements POST /payments/{reference}/verify.
+//
+// This is what stops a payment being stuck on "pending" forever when there is
+// no webhook configured: we ask Chapa for the CURRENT state, store it, and
+// return the updated record. Chapa is the source of truth; our copy is just a
+// cache of it.
+//
+// The amount and currency must match what we recorded before we accept any
+// status, so a mismatched or mixed-up reference can never mark the wrong
+// payment as paid.
+func (a *application) handleVerifyPayment(w http.ResponseWriter, r *http.Request) {
+	reference := r.PathValue("reference")
+
+	payment, ok := a.store.Get(reference)
+	if !ok {
+		writeError(w, http.StatusNotFound, "payment not found")
+		return
+	}
+
+	verified, err := a.chapa.Verify(r.Context(), payment.Reference)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "chapa verify failed: "+err.Error())
+		return
+	}
+
+	if verified.Amount != payment.Amount || !strings.EqualFold(verified.Currency, payment.Currency) {
+		writeError(w, http.StatusConflict, fmt.Sprintf(
+			"amount or currency mismatch: chapa says %d %s, we recorded %d %s",
+			verified.Amount, verified.Currency, payment.Amount, payment.Currency))
+		return
+	}
+
+	newStatus := localStatusFromChapa(verified.Status)
+	changed, err := a.store.SetStatus(payment.Reference, newStatus)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not update payment")
+		return
+	}
+
+	updated, _ := a.store.Get(payment.Reference)
+	writeJSON(w, http.StatusOK, verifyResponse{
+		Payment:     updated,
+		ChapaStatus: verified.Status,
+		Changed:     changed,
+	})
+}
+
 // validate checks the input before we ever talk to Chapa.
 func (r *initializeRequest) validate() error {
 	if r.Amount < 100 {

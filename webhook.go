@@ -5,20 +5,21 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strings"
 )
 
 // chapaWebhookEvent is the Chapa v2 webhook body. In v2 the interesting
 // fields sit at the TOP LEVEL of the JSON (there is no "data" wrapper).
 type chapaWebhookEvent struct {
-	WebhookType       string         `json:"webhook_type"` // "payment"
-	Event             string         `json:"event"`        // "payment.success"
-	Status            string         `json:"status"`       // "success"
-	Mode              string         `json:"mode"`         // "test" or "live"
-	Amount            string         `json:"amount"`       // string, in cents
-	Currency          string         `json:"currency"`
-	MerchantReference string         `json:"merchant_reference"`
-	ChapaReference    string         `json:"chapa_reference"`
-	Meta              map[string]any `json:"meta"`
+	WebhookType       string          `json:"webhook_type"` // "payment"
+	Event             string          `json:"event"`        // "payment.success"
+	Status            string          `json:"status"`       // "success"
+	Mode              string          `json:"mode"`         // "test" or "live"
+	Amount            json.RawMessage `json:"amount"`       // cents, in the major unit; may arrive as a string OR a number
+	Currency          string          `json:"currency"`
+	MerchantReference string          `json:"merchant_reference"`
+	ChapaReference    string          `json:"chapa_reference"`
+	Meta              map[string]any  `json:"meta"`
 }
 
 // handleChapaWebhook implements POST /webhooks/chapa.
@@ -52,9 +53,16 @@ func (a *application) handleChapaWebhook(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// We only act on successful payments. Acknowledge everything else with
-	// 200 so Chapa stops retrying events we do not handle.
-	if event.WebhookType != "payment" || event.Event != "payment.success" {
+	// We act on EVERY payment event ("payment.success", "payment.failed",
+	// "payment.cancelled", ...), because a payment the customer saw fail is
+	// just as important to record as one that succeeded. Anything that is not a
+	// payment event (payouts, refunds, ...) is acknowledged with 200 so Chapa
+	// stops retrying something we do not handle.
+	if event.WebhookType != "" && event.WebhookType != "payment" {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored", "event": event.Event})
+		return
+	}
+	if !strings.HasPrefix(event.Event, "payment.") {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ignored", "event": event.Event})
 		return
 	}
@@ -76,16 +84,7 @@ func (a *application) handleChapaWebhook(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if verified.Status != "SUCCESS" {
-		// Chapa says the payment is not successful (yet). Change nothing.
-		writeJSON(w, http.StatusOK, map[string]string{
-			"status":       "not_paid",
-			"chapa_status": verified.Status,
-		})
-		return
-	}
-
-	if verified.Amount != payment.Amount || verified.Currency != payment.Currency {
+	if verified.Amount != payment.Amount || !strings.EqualFold(verified.Currency, payment.Currency) {
 		// The amount or currency does not match what we recorded. Refuse.
 		log.Printf("webhook: mismatch for %s: chapa=%d %s, ours=%d %s",
 			payment.Reference, verified.Amount, verified.Currency, payment.Amount, payment.Currency)
@@ -93,15 +92,20 @@ func (a *application) handleChapaWebhook(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// 5. Flip pending -> paid exactly once. "changed" is false on a duplicate.
-	changed, err := a.store.MarkPaid(payment.Reference)
+	// 5. Store the status Chapa just confirmed. A duplicate changes nothing,
+	// and because "paid" is final, a late "payment.failed" can never un-pay a
+	// payment that already succeeded.
+	newStatus := localStatusFromChapa(verified.Status)
+	changed, err := a.store.SetStatus(payment.Reference, newStatus)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not update payment")
 		return
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":  "ok",
-		"changed": changed,
+		"status":         "ok",
+		"chapa_status":   verified.Status,
+		"payment_status": newStatus,
+		"changed":        changed,
 	})
 }

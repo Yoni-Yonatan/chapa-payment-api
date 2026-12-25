@@ -165,13 +165,19 @@ func (s *Store) SetCheckout(reference, checkoutURL, chapaReference string) error
 	return s.saveLocked()
 }
 
-// MarkPaid flips a payment to "paid" EXACTLY ONCE.
+// SetStatus moves a payment to status and reports whether anything changed.
 //
-// It returns changed=false when the payment was already paid (a duplicate
-// webhook), so the caller can tell the two cases apart. Because the whole
-// read-modify-write happens under s.mu, two webhooks that arrive at the same
-// moment cannot both flip it: the first changes it, the second sees "paid".
-func (s *Store) MarkPaid(reference string) (changed bool, err error) {
+// Two rules make this safe to call from several places (webhook, reconcile
+// endpoint) at the same time:
+//
+//  1. "paid" is FINAL. Once money has arrived we never move a payment away
+//     from it, so a late, duplicated or out-of-order event cannot un-pay it.
+//  2. Everything else is idempotent: setting the status it already has
+//     changes nothing and reports changed=false.
+//
+// The whole read-modify-write happens under s.mu, so two callers racing on the
+// same payment cannot both report changed=true.
+func (s *Store) SetStatus(reference, status string) (changed bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -179,14 +185,27 @@ func (s *Store) MarkPaid(reference string) (changed bool, err error) {
 	if !ok {
 		return false, fmt.Errorf("payment %s not found", reference)
 	}
+	if p.Status == status {
+		return false, nil // already there: nothing to write
+	}
 	if p.Status == StatusPaid {
-		return false, nil // already paid: change nothing
+		return false, nil // already paid: never downgrade
 	}
 
-	p.Status = StatusPaid
+	p.Status = status
 	p.UpdatedAt = time.Now().UTC()
 	if err := s.saveLocked(); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// MarkPaid flips a payment to "paid" EXACTLY ONCE.
+//
+// It returns changed=false when the payment was already paid (a duplicate
+// webhook), so the caller can tell the two cases apart. Because the whole
+// read-modify-write happens under s.mu, two webhooks that arrive at the same
+// moment cannot both flip it: the first changes it, the second sees "paid".
+func (s *Store) MarkPaid(reference string) (changed bool, err error) {
+	return s.SetStatus(reference, StatusPaid)
 }
