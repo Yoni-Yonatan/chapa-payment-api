@@ -300,3 +300,38 @@ func TestWebhook_NonPaymentEvent_Ignored(t *testing.T) {
 		t.Errorf("payment status = %q, want %q", got.Status, StatusPending)
 	}
 }
+
+// The service-fee rule must apply on the webhook path too: 100 recorded, Chapa
+// reports amount 103 with service_fee 3 -> accept.
+func TestWebhook_ServiceFeeOnTop_MarksPaid(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyFull("SUCCESS", 103, 3, "ETB"))
+	seed(t, store, "ref_abc123", 100, "ETB")
+
+	body := paymentWebhookBody("ref_abc123")
+	rec := postWebhook(app, body, signPayload("test-secret", body))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body)
+	}
+
+	got, _ := store.Get("ref_abc123")
+	if got.Status != StatusPaid {
+		t.Errorf("payment status = %q, want %q", got.Status, StatusPaid)
+	}
+}
+
+// A fee that does not explain the difference must still be refused.
+func TestWebhook_FeeDoesNotExplainDifference_IsRejected(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyFull("SUCCESS", 103, 2, "ETB"))
+	seed(t, store, "ref_abc123", 100, "ETB")
+
+	body := paymentWebhookBody("ref_abc123")
+	if rec := postWebhook(app, body, signPayload("test-secret", body)); rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+
+	got, _ := store.Get("ref_abc123")
+	if got.Status != StatusPending {
+		t.Errorf("payment status = %q, want %q", got.Status, StatusPending)
+	}
+}

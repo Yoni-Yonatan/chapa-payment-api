@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -150,9 +151,11 @@ type verifyResponse struct {
 // return the updated record. Chapa is the source of truth; our copy is just a
 // cache of it.
 //
-// The amount and currency must match what we recorded before we accept any
-// status, so a mismatched or mixed-up reference can never mark the wrong
-// payment as paid.
+// The currency must match, and the amount must be ours, before we accept any
+// status. "Ours" means either an exact match or Chapa's amount minus its
+// service fee, because Chapa can add that fee on top (100 recorded can come
+// back as amount 103, service_fee 3). Everything else is refused, so a
+// mismatched or mixed-up reference can never mark the wrong payment as paid.
 func (a *application) handleVerifyPayment(w http.ResponseWriter, r *http.Request) {
 	reference := r.PathValue("reference")
 
@@ -168,10 +171,28 @@ func (a *application) handleVerifyPayment(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if verified.Amount != payment.Amount || !strings.EqualFold(verified.Currency, payment.Currency) {
+	// Log what Chapa actually said so a mismatch is diagnosable from the logs
+	// alone. Money fields and our own reference only - no keys, no customer data.
+	logVerification(payment.Reference, verified)
+
+	if !strings.EqualFold(verified.Currency, payment.Currency) {
+		log.Printf("chapa verify: CURRENCY MISMATCH reference=%s recorded=%s verified=%s",
+			payment.Reference, payment.Currency, verified.Currency)
 		writeError(w, http.StatusConflict, fmt.Sprintf(
-			"amount or currency mismatch: chapa says %d %s, we recorded %d %s",
-			verified.Amount, verified.Currency, payment.Amount, payment.Currency))
+			"currency mismatch: chapa says %s, we recorded %s",
+			verified.Currency, payment.Currency))
+		return
+	}
+
+	// Accept an exact match, or Chapa's amount with its service fee removed.
+	// Everything else is a genuine mismatch.
+	if !amountMatches(payment.Amount, *verified) {
+		log.Printf("chapa verify: AMOUNT MISMATCH reference=%s recorded=%d verified_amount=%d service_fee=%d net=%d",
+			payment.Reference, payment.Amount,
+			verified.Amount, verified.ServiceFee, verified.Amount-verified.ServiceFee)
+		writeError(w, http.StatusConflict, fmt.Sprintf(
+			"amount mismatch: chapa says %d (service_fee %d, net %d), we recorded %d",
+			verified.Amount, verified.ServiceFee, verified.Amount-verified.ServiceFee, payment.Amount))
 		return
 	}
 

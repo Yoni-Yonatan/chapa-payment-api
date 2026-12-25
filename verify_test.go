@@ -8,21 +8,28 @@ import (
 	"testing"
 )
 
-// fakeVerifyStatus returns a Chapa-style verify response carrying an arbitrary
-// v2 status, so a test can simulate SUCCESS, PENDING, FAILED, CANCELLED, ...
-func fakeVerifyStatus(status string, amount int64, currency string) http.HandlerFunc {
+// fakeVerifyFull returns a Chapa-style verify response with an explicit service
+// fee, so tests can simulate Chapa adding its fee ON TOP of the amount asked
+// for (recorded 100 -> amount 103, service_fee 3).
+func fakeVerifyFull(status string, amount, serviceFee int64, currency string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":  "success",
 			"message": "Payment verification result",
 			"data": map[string]any{
-				"status":   status,
-				"amount":   amount,
-				"currency": currency,
+				"status":      status,
+				"amount":      amount,
+				"service_fee": serviceFee,
+				"currency":    currency,
 			},
 		})
 	}
+}
+
+// fakeVerifyStatus is fakeVerifyFull with no service fee.
+func fakeVerifyStatus(status string, amount int64, currency string) http.HandlerFunc {
+	return fakeVerifyFull(status, amount, 0, currency)
 }
 
 // postVerify calls the reconcile handler the way the router would.
@@ -210,5 +217,156 @@ func TestSetStatus_UnknownReference_Errors(t *testing.T) {
 	}
 	if _, err := store.SetStatus("ref_nope", StatusPaid); err == nil {
 		t.Error("expected an error for an unknown reference")
+	}
+}
+
+// --- the service-fee rule -------------------------------------------------
+
+// Chapa can add its service fee on top of the amount requested, so the verified
+// amount may be larger than our record. Exactly two shapes may be accepted:
+// an exact match, or amount - service_fee == recorded.
+func TestAmountMatches(t *testing.T) {
+	cases := []struct {
+		name     string
+		recorded int64
+		amount   int64
+		fee      int64
+		want     bool
+	}{
+		{name: "exact match, no fee", recorded: 100, amount: 100, fee: 0, want: true},
+		{name: "fee added on top", recorded: 100, amount: 103, fee: 3, want: true},
+		{name: "fee added on top, large", recorded: 10000, amount: 10250, fee: 250, want: true},
+		{name: "exact match even though a fee is reported", recorded: 100, amount: 100, fee: 3, want: true},
+		{name: "real world 100.00 -> 103.00", recorded: 10000, amount: 10300, fee: 300, want: true},
+
+		{name: "fee does not explain the difference", recorded: 100, amount: 103, fee: 0, want: false},
+		{name: "wrong fee", recorded: 100, amount: 103, fee: 2, want: false},
+		{name: "overpaid", recorded: 100, amount: 150, fee: 0, want: false},
+		{name: "overpaid even with a fee", recorded: 100, amount: 150, fee: 3, want: false},
+		{name: "underpaid", recorded: 100, amount: 97, fee: 0, want: false},
+		{name: "doubled", recorded: 100, amount: 200, fee: 0, want: false},
+		{name: "zero recorded", recorded: 0, amount: 100, fee: 0, want: false},
+
+		// A negative fee is corrupt data and must never be used to explain a
+		// shortfall: 97 - (-3) == 100 would otherwise look like a match.
+		{name: "negative fee hides a shortfall", recorded: 100, amount: 97, fee: -3, want: false},
+		{name: "negative fee with an exact amount", recorded: 100, amount: 100, fee: -3, want: false},
+		{name: "negative fee, large", recorded: 10000, amount: 1, fee: -9999, want: false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := amountMatches(c.recorded, verifyResult{Amount: c.amount, ServiceFee: c.fee})
+			if got != c.want {
+				t.Errorf("amountMatches(recorded=%d, amount=%d, service_fee=%d) = %v, want %v",
+					c.recorded, c.amount, c.fee, got, c.want)
+			}
+		})
+	}
+}
+
+// The exact case that was reported: 100 recorded, Chapa returns 103 with a
+// service fee of 3. This must be ACCEPTED.
+func TestVerify_ServiceFeeOnTop_IsAccepted(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyFull("SUCCESS", 103, 3, "ETB"))
+	seed(t, store, "ref_abc123", 100, "ETB")
+
+	rec := postVerify(app, "ref_abc123")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body)
+	}
+
+	got, _ := store.Get("ref_abc123")
+	if got.Status != StatusPaid {
+		t.Errorf("stored status = %q, want %q", got.Status, StatusPaid)
+	}
+}
+
+// The amount check must still bite: 103 - 2 = 101, which is not 100.
+func TestVerify_FeeDoesNotExplainDifference_IsRejected(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyFull("SUCCESS", 103, 2, "ETB"))
+	seed(t, store, "ref_abc123", 100, "ETB")
+
+	if rec := postVerify(app, "ref_abc123"); rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+
+	got, _ := store.Get("ref_abc123")
+	if got.Status != StatusPending {
+		t.Errorf("stored status = %q, want %q", got.Status, StatusPending)
+	}
+}
+
+func TestVerify_Overpaid_IsRejected(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyFull("SUCCESS", 150, 3, "ETB"))
+	seed(t, store, "ref_abc123", 100, "ETB")
+
+	if rec := postVerify(app, "ref_abc123"); rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+}
+
+// A fee must never be able to make a SMALLER amount look correct.
+func TestVerify_Underpaid_IsRejected(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyFull("SUCCESS", 97, 0, "ETB"))
+	seed(t, store, "ref_abc123", 100, "ETB")
+
+	if rec := postVerify(app, "ref_abc123"); rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+}
+
+// A negative service fee is corrupt data. Left alone it would satisfy
+// 97 - (-3) == 100 and turn a short payment into a settled one, so it is
+// refused outright.
+func TestVerify_NegativeServiceFee_IsRejected(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyFull("SUCCESS", 97, -3, "ETB"))
+	seed(t, store, "ref_abc123", 100, "ETB")
+
+	rec := postVerify(app, "ref_abc123")
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409 (body: %s)", rec.Code, rec.Body)
+	}
+
+	got, _ := store.Get("ref_abc123")
+	if got.Status != StatusPending {
+		t.Errorf("stored status = %q, want %q", got.Status, StatusPending)
+	}
+}
+
+// The currency check must survive the amount fix: the right amount in the wrong
+// currency is still a mismatch.
+func TestVerify_CurrencyMismatch_IsRejected(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyFull("SUCCESS", 103, 3, "USD"))
+	seed(t, store, "ref_abc123", 100, "ETB")
+
+	if rec := postVerify(app, "ref_abc123"); rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+
+	got, _ := store.Get("ref_abc123")
+	if got.Status != StatusPending {
+		t.Errorf("stored status = %q, want %q", got.Status, StatusPending)
+	}
+}
+
+// The SUCCESS rule must survive too: an amount that matches perfectly is still
+// not a payment when Chapa has not said SUCCESS.
+func TestVerify_NonSuccessStatus_IsNeverPaid(t *testing.T) {
+	for _, status := range []string{"PENDING", "AUTH_NEEDED", "INCOMPLETE", "FAILED", "CANCELLED"} {
+		t.Run(status, func(t *testing.T) {
+			app, store := newTestApp(t, fakeVerifyFull(status, 103, 3, "ETB"))
+			seed(t, store, "ref_abc123", 100, "ETB")
+
+			// It is recorded, just not as paid.
+			if rec := postVerify(app, "ref_abc123"); rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", rec.Code)
+			}
+
+			got, _ := store.Get("ref_abc123")
+			if got.Status == StatusPaid {
+				t.Errorf("chapa status %q must never mark a payment as paid", status)
+			}
+		})
 	}
 }

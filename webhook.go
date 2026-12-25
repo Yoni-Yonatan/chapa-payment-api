@@ -84,11 +84,24 @@ func (a *application) handleChapaWebhook(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	if verified.Amount != payment.Amount || !strings.EqualFold(verified.Currency, payment.Currency) {
-		// The amount or currency does not match what we recorded. Refuse.
-		log.Printf("webhook: mismatch for %s: chapa=%d %s, ours=%d %s",
-			payment.Reference, verified.Amount, verified.Currency, payment.Amount, payment.Currency)
-		writeError(w, http.StatusConflict, "amount or currency mismatch")
+	// Log what Chapa actually said so a mismatch is diagnosable from the logs
+	// alone. Money fields and our own reference only - no keys, no customer data.
+	logVerification(payment.Reference, verified)
+
+	if !strings.EqualFold(verified.Currency, payment.Currency) {
+		log.Printf("webhook: CURRENCY MISMATCH for %s: chapa=%s, ours=%s",
+			payment.Reference, verified.Currency, payment.Currency)
+		writeError(w, http.StatusConflict, "currency mismatch")
+		return
+	}
+
+	// Accept an exact match, or Chapa's amount with its service fee removed
+	// (Chapa can add the fee on top: 100 recorded -> amount 103, service_fee 3).
+	if !amountMatches(payment.Amount, *verified) {
+		log.Printf("webhook: AMOUNT MISMATCH for %s: recorded=%d verified_amount=%d service_fee=%d net=%d",
+			payment.Reference, payment.Amount,
+			verified.Amount, verified.ServiceFee, verified.Amount-verified.ServiceFee)
+		writeError(w, http.StatusConflict, "amount mismatch")
 		return
 	}
 
