@@ -67,18 +67,23 @@ func paymentWebhookBody(reference string) []byte {
 // fakeVerify returns a Chapa-style verify response. The amount/currency let a
 // test simulate a mismatch.
 func fakeVerify(amount int64, currency string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":  "success",
-			"message": "Payment details",
-			"data": map[string]any{
-				"status":   "SUCCESS",
-				"amount":   amount,
-				"currency": currency,
-			},
-		})
-	}
+	return fakeVerifyStatus("SUCCESS", amount, currency)
+}
+
+// paymentFailedWebhookBody returns a realistic Chapa v2 "payment.failed" body.
+// Its amount is a JSON NUMBER on purpose: Chapa is inconsistent about sending a
+// string or a number, and neither may make the handler reject the webhook.
+func paymentFailedWebhookBody(reference string) []byte {
+	return []byte(`{
+		"webhook_type": "payment",
+		"event": "payment.failed",
+		"status": "failed",
+		"mode": "test",
+		"amount": 10000,
+		"currency": "ETB",
+		"merchant_reference": "` + reference + `",
+		"chapa_reference": "CH123ABC"
+	}`)
 }
 
 // postWebhook sends a signed webhook through the real handler.
@@ -236,5 +241,97 @@ func TestStore_MarkPaid_OnlyOnce_Concurrently(t *testing.T) {
 
 	if changedCount != 1 {
 		t.Fatalf("changed count = %d, want exactly 1", changedCount)
+	}
+}
+
+// A payment the customer saw fail must be recorded as failed, not left
+// "pending" forever. The body also carries the amount as a JSON number.
+func TestWebhook_FailedEvent_MarksFailed(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyStatus("FAILED", 10000, "ETB"))
+	seed(t, store, "ref_abc123", 10000, "ETB")
+
+	body := paymentFailedWebhookBody("ref_abc123")
+	rec := postWebhook(app, body, signPayload("test-secret", body))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body)
+	}
+
+	got, _ := store.Get("ref_abc123")
+	if got.Status != StatusFailed {
+		t.Errorf("payment status = %q, want %q", got.Status, StatusFailed)
+	}
+}
+
+// Once a payment is paid, a late or out-of-order failure event must not un-pay
+// it. This is the difference between a bug and money going missing.
+func TestWebhook_LateFailure_DoesNotUnPay(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyStatus("FAILED", 10000, "ETB"))
+	seed(t, store, "ref_abc123", 10000, "ETB")
+
+	if _, err := store.SetStatus("ref_abc123", StatusPaid); err != nil {
+		t.Fatalf("SetStatus: %v", err)
+	}
+
+	body := paymentFailedWebhookBody("ref_abc123")
+	postWebhook(app, body, signPayload("test-secret", body))
+
+	got, _ := store.Get("ref_abc123")
+	if got.Status != StatusPaid {
+		t.Errorf("payment status = %q, want %q (paid is final)", got.Status, StatusPaid)
+	}
+}
+
+// Events that are not about payments (payouts, refunds, ...) must be
+// acknowledged with 200 so Chapa stops retrying them, and must change nothing.
+func TestWebhook_NonPaymentEvent_Ignored(t *testing.T) {
+	app, store := newTestApp(t, fakeVerify(10000, "ETB"))
+	seed(t, store, "ref_abc123", 10000, "ETB")
+
+	body := []byte(`{"webhook_type":"payout","event":"payout.success","merchant_reference":"ref_abc123"}`)
+	rec := postWebhook(app, body, signPayload("test-secret", body))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+
+	got, _ := store.Get("ref_abc123")
+	if got.Status != StatusPending {
+		t.Errorf("payment status = %q, want %q", got.Status, StatusPending)
+	}
+}
+
+// The service-fee rule must apply on the webhook path too: 100 recorded, Chapa
+// reports amount 103 with service_fee 3 -> accept.
+func TestWebhook_ServiceFeeOnTop_MarksPaid(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyFull("SUCCESS", 103, 3, "ETB"))
+	seed(t, store, "ref_abc123", 100, "ETB")
+
+	body := paymentWebhookBody("ref_abc123")
+	rec := postWebhook(app, body, signPayload("test-secret", body))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (body: %s)", rec.Code, rec.Body)
+	}
+
+	got, _ := store.Get("ref_abc123")
+	if got.Status != StatusPaid {
+		t.Errorf("payment status = %q, want %q", got.Status, StatusPaid)
+	}
+}
+
+// A fee that does not explain the difference must still be refused.
+func TestWebhook_FeeDoesNotExplainDifference_IsRejected(t *testing.T) {
+	app, store := newTestApp(t, fakeVerifyFull("SUCCESS", 103, 2, "ETB"))
+	seed(t, store, "ref_abc123", 100, "ETB")
+
+	body := paymentWebhookBody("ref_abc123")
+	if rec := postWebhook(app, body, signPayload("test-secret", body)); rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want 409", rec.Code)
+	}
+
+	got, _ := store.Get("ref_abc123")
+	if got.Status != StatusPending {
+		t.Errorf("payment status = %q, want %q", got.Status, StatusPending)
 	}
 }

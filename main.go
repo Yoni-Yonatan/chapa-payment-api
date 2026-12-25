@@ -37,6 +37,7 @@ func (a *application) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /health", handleHealth)
 	mux.HandleFunc("POST /payments/initialize", a.handleInitialize)
 	mux.HandleFunc("GET /payments/{reference}", a.handleGetPayment)
+	mux.HandleFunc("POST /payments/{reference}/verify", a.handleVerifyPayment)
 	mux.HandleFunc("POST /webhooks/chapa", a.handleChapaWebhook)
 }
 
