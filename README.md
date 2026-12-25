@@ -167,3 +167,9 @@ Expected: still `200`, but `{"changed":false,"status":"ok"}` — the payment sta
   never left half-written.
 - `Store` uses a `sync.Mutex` so two webhooks arriving at the same moment cannot
   both flip a payment to `paid`.
+
+## Verify a payment manually
+
+    curl.exe -X POST http://localhost:3000/payments/YOUR_REFERENCE/verify
+
+This project uses Chapa API v2 in test mode.
