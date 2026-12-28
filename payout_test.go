@@ -318,6 +318,30 @@ func payoutWebhookBody(event, reference, accountNumber string) []byte {
 // Pure functions
 // ---------------------------------------------------------------------------
 
+// formatCents is display only - the stored and sent value stays the integer - but it
+// is what a human reads in a 409, so the awkward cases (sub-unit, whole units,
+// trailing zero, negative) are pinned here.
+func TestFormatCents(t *testing.T) {
+	for _, tc := range []struct {
+		cents int64
+		want  string
+	}{
+		{0, "0.00"},
+		{1, "0.01"},
+		{5, "0.05"},
+		{99, "0.99"},
+		{100, "1.00"},
+		{1000, "10.00"},
+		{12345, "123.45"},
+		{100000, "1000.00"},
+		{-1000, "-10.00"},
+	} {
+		if got := formatCents(tc.cents); got != tc.want {
+			t.Errorf("formatCents(%d) = %q, want %q", tc.cents, got, tc.want)
+		}
+	}
+}
+
 func TestNewPayoutReference_IsUniqueAndShort(t *testing.T) {
 	seen := map[string]bool{}
 	for i := 0; i < 200; i++ {
@@ -1263,13 +1287,49 @@ func TestPayouts_Verify_100xMismatch(t *testing.T) {
 		if rec.Code != http.StatusConflict {
 			t.Fatalf("status = %d, want 409 (body: %s)", rec.Code, rec.Body)
 		}
-		if !strings.Contains(rec.Body.String(), "chapa says 100000") {
-			t.Fatalf("body = %s, want it to quote Chapa's 100000", rec.Body)
+
+		// The 409 has to be readable by a human: both amounts in cents AND in
+		// ETB, what happened to the row, and the known 100x case named outright.
+		msg := rec.Body.String()
+		for _, want := range []string{
+			"chapa says 100000 cents (1000.00 ETB",
+			"we recorded 1000 cents (10.00 ETB)",
+			"nothing was changed and the payout stays pending",
+			"exactly 100x",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("body = %s, want it to contain %q", msg, want)
+			}
 		}
 
 		got, _ := payouts.Get("po_bulk1")
 		if got.Status != StatusPending {
 			t.Fatalf("status = %q, want %q", got.Status, StatusPending)
+		}
+		// The message promises nothing changed, so nothing may have changed.
+		if got.ChapaStatus != "" || got.FailureReason != "" {
+			t.Fatalf("chapa_status = %q, failure_reason = %q, want both untouched",
+				got.ChapaStatus, got.FailureReason)
+		}
+	})
+
+	// The 100x hint must only appear when it is TRUE. A plain mismatch (a wrong
+	// amount that is not a factor of 100) gets the amounts, not the story.
+	t.Run("a mismatch that is not 100x says nothing about bulk", func(t *testing.T) {
+		fake := newPayoutFake("SUCCESS", 1030)
+		app, payouts := newPayoutApp(t, fake)
+		seedPayout(t, payouts, "po_test", 1000)
+
+		rec := verifyPayout(app, "po_test")
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409 (body: %s)", rec.Code, rec.Body)
+		}
+		msg := rec.Body.String()
+		if !strings.Contains(msg, "chapa says 1030 cents (10.30 ETB") {
+			t.Fatalf("body = %s, want both amounts spelled out", msg)
+		}
+		if strings.Contains(msg, "100x") {
+			t.Fatalf("body = %s, must not claim the 100x bulk case for 1030 vs 1000", msg)
 		}
 	})
 

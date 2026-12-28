@@ -649,12 +649,18 @@ can be closed as `failed` by us while Chapa still holds a live payout.
 
 An amount that disagrees with the record can never become `paid` — that is the one
 status that means money reached the recipient, and both `POST /payouts/{reference}/verify`
-and the `payout.*` webhook check it, so a 100× row answers
-`409 amount mismatch: chapa says 100000 (service_fee 0), we recorded 1000` and stays
-`pending`. The exception is a payout Chapa itself says is **over** (`failed`,
-`cancelled`, `blocked`, `reversed`): that cannot be money delivered at the wrong
-amount, so it closes as `failed` with both numbers in `failure_reason` — otherwise
-such a row could never leave `pending` at all.
+and the `payout.*` webhook check it, so a 100× row answers `409` and stays `pending`.
+The 409 spells both amounts out in cents and in ETB, says that nothing changed, and
+names this defect when the two are exactly 100× apart:
+
+```json
+{"error":"amount mismatch: chapa says 100000 cents (1000.00 ETB, service_fee 0 cents), we recorded 1000 cents (10.00 ETB); nothing was changed and the payout stays pending - exactly 100x, the known bulk-payout discrepancy: cancel the batch at Chapa (or ask Chapa to correct the amount), then verify again"}
+```
+
+The exception is a payout Chapa itself says is **over** (`failed`, `cancelled`,
+`blocked`, `reversed`): that cannot be money delivered at the wrong amount, so it
+closes as `failed` with both numbers in `failure_reason` — otherwise such a row could
+never leave `pending` at all.
 
 So the way out of the two rows, in order:
 

@@ -296,9 +296,8 @@ func (a *application) handleVerifyPayout(w http.ResponseWriter, r *http.Request)
 	if verified.Amount != payout.Amount && localStatusFromChapa(verified.Status) != StatusFailed {
 		log.Printf("chapa payout verify: AMOUNT MISMATCH reference=%s recorded=%d verified=%d service_fee=%d chapa_status=%s",
 			payout.Reference, payout.Amount, verified.Amount, verified.ServiceFee, verified.Status)
-		writeError(w, http.StatusConflict, fmt.Sprintf(
-			"amount mismatch: chapa says %d (service_fee %d), we recorded %d",
-			verified.Amount, verified.ServiceFee, payout.Amount))
+		writeError(w, http.StatusConflict,
+			amountMismatchMessage(verified.Amount, payout.Amount, verified.ServiceFee, payout.Currency))
 		return
 	}
 
@@ -610,6 +609,45 @@ func amountMismatchReason(chapaStatus string, chapaAmount, recordedAmount int64)
 	return fmt.Sprintf(
 		"chapa reports the payout as %s and its amount does not match what we recorded: chapa says %d cents, we recorded %d cents - closed as failed, never as paid",
 		chapaStatus, chapaAmount, recordedAmount)
+}
+
+// formatCents renders integer cents the way a human reads money: 100000 -> 1000.00.
+// It is display only - the stored and transmitted value stays the integer.
+func formatCents(cents int64) string {
+	sign := ""
+	if cents < 0 {
+		sign, cents = "-", -cents
+	}
+	return fmt.Sprintf("%s%d.%02d", sign, cents/100, cents%100)
+}
+
+// amountMismatchMessage is the 409 body when Chapa's payout amount disagrees with
+// what we recorded.
+//
+// The old text ("chapa says 100000, we recorded 1000") is accurate but reads like a
+// formatting bug, so it sends the reader looking in the wrong place. This one spells
+// out both amounts in cents AND in the currency, and - when the two are exactly a
+// factor of 100 apart - names the known bulk-payout discrepancy outright, so the next
+// person does not have to redo the investigation. It also says what actually happened
+// to the row, because "did this just mark my payout paid?" is the first thing anyone
+// asks after a 409 from a verify endpoint.
+func amountMismatchMessage(chapaAmount, recordedAmount, serviceFee int64, currency string) string {
+	money := func(cents int64) string {
+		if currency == "" {
+			return formatCents(cents)
+		}
+		return formatCents(cents) + " " + currency
+	}
+
+	msg := fmt.Sprintf(
+		"amount mismatch: chapa says %d cents (%s, service_fee %d cents), we recorded %d cents (%s); nothing was changed and the payout stays pending",
+		chapaAmount, money(chapaAmount), serviceFee, recordedAmount, money(recordedAmount))
+
+	// Only claim the known defect when the numbers really are 100x apart.
+	if recordedAmount > 0 && chapaAmount == recordedAmount*100 {
+		msg += " - exactly 100x, the known bulk-payout discrepancy: cancel the batch at Chapa (or ask Chapa to correct the amount), then verify again"
+	}
+	return msg
 }
 
 // recordPayoutFailure closes one payout as failed, with Chapa's own text as the
