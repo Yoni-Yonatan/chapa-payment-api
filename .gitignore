@@ -11,3 +11,8 @@ payouts.json
 # Compiled binaries (any .exe, plus the bare binary name)
 *.exe
 chapa-payment-api
+
+# temporary request bodies used for manual test-mode runs
+/payout*.json
+/charge*.json
+/bulk*.json
