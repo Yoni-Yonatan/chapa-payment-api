@@ -1,8 +1,11 @@
 # Secrets — never commit these
 .env
 
-# Local data file (runtime state)
+# Legacy local data files. The server no longer reads or writes these - payments
+# and payouts live in PostgreSQL - but the files may still exist on a machine
+# that ran an older version, so they stay ignored.
 payments.json
+payouts.json
 *.tmp
 
 # Compiled binaries (any .exe, plus the bare binary name)

@@ -5,6 +5,9 @@ import "strings"
 // Chapa v2 payment statuses, as returned in data.status by
 // GET /v2/payments/{reference}/verify and in the "status" field of a webhook.
 //
+// Payouts report the same vocabulary (plus REVERSED), so this one mapping is
+// shared by payments, direct charges and payouts.
+//
 // They are UPPERCASE in v2 (v1 used lowercase, and even "failed/cancelled"),
 // which is why the comparison happens in exactly one place, here.
 const (
@@ -15,6 +18,11 @@ const (
 	chapaStatusFailed     = "FAILED"
 	chapaStatusCancelled  = "CANCELLED"
 	chapaStatusBlocked    = "BLOCKED"
+
+	// REVERSED is a payout-only outcome: the payout was sent and then the funds
+	// came back. The money did NOT stay with the recipient, so it maps to
+	// "failed" for the same reason FAILED does.
+	chapaStatusReversed = "REVERSED"
 )
 
 // localStatusFromChapa maps a Chapa status onto the status WE store.
@@ -40,7 +48,7 @@ func localStatusFromChapa(chapaStatus string) string {
 	// each part on its own rather than only whole-string equality.
 	for _, part := range strings.FieldsFunc(normalized, isStatusSeparator) {
 		switch strings.TrimSpace(part) {
-		case chapaStatusFailed, chapaStatusCancelled, chapaStatusBlocked:
+		case chapaStatusFailed, chapaStatusCancelled, chapaStatusBlocked, chapaStatusReversed:
 			return StatusFailed
 		}
 	}

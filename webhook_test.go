@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,31 +12,54 @@ import (
 
 // newTestApp builds an application whose Chapa client points at a FAKE
 // server, so tests never touch the real Chapa API.
-func newTestApp(t *testing.T, chapaHandler http.HandlerFunc) (*application, *Store) {
+func newTestApp(t *testing.T, chapaHandler http.HandlerFunc) (*application, PaymentStore) {
+	t.Helper()
+	app, store, _ := newTestAppWithStores(t, chapaHandler)
+	return app, store
+}
+
+// newTestAppWithStores is newTestApp plus the payout store, for the tests that
+// exercise payouts. Keeping it separate means the existing payment tests did
+// not have to change.
+//
+// The stores here are the in-memory fakes from memstore_test.go: handler tests
+// are about routing, JSON, status codes and validation, and they must not need a
+// database. The storage rules themselves are tested against PostgreSQL in
+// pg_store_test.go.
+func newTestAppWithStores(t *testing.T, chapaHandler http.HandlerFunc) (*application, PaymentStore, PayoutStore) {
 	t.Helper()
 
 	fakeChapa := httptest.NewServer(chapaHandler)
 	t.Cleanup(fakeChapa.Close) // shut the fake server down when the test ends
 
-	store, err := NewStore(filepath.Join(t.TempDir(), "payments.json"))
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
+	store := newMemPaymentStore()
+	payouts := newMemPayoutStore()
 
 	app := &application{
-		cfg:   Config{ChapaWebhookSecret: "test-secret"},
-		store: store,
+		// A non-empty webhook secret and the default payout cap, so the tests
+		// exercise the same shape a real (validated) Config would have.
+		//
+		// BulkPayoutsEnabled is ON here on purpose, and only here. The SHIPPED
+		// default is off - a zero Config refuses POST /payouts/bulk, see
+		// bulkPayoutsDisabledMessage and TestPayouts_Bulk_IsDisabledByDefault - but
+		// the bulk machinery itself still has to be exercised: the validation, the
+		// all-or-nothing insert, the exact body we put on the wire, and what happens
+		// to the rows when Chapa answers. Keeping those tests alive is what makes it
+		// safe to switch bulk back on once Chapa confirms the amount unit.
+		cfg:     Config{ChapaWebhookSecret: "test-secret", MaxPayoutCents: defaultMaxPayoutCents, BulkPayoutsEnabled: true},
+		store:   store,
+		payouts: payouts,
 		chapa: &ChapaClient{
 			secretKey: "CHAPA_TEST_fake-for-tests",
 			baseURL:   fakeChapa.URL, // <-- point the client at the fake server
 			http:      fakeChapa.Client(),
 		},
 	}
-	return app, store
+	return app, store, payouts
 }
 
 // seed adds one pending payment to the store.
-func seed(t *testing.T, store *Store, reference string, amount int64, currency string) {
+func seed(t *testing.T, store PaymentStore, reference string, amount int64, currency string) {
 	t.Helper()
 	err := store.Create(&Payment{
 		Reference: reference,
@@ -211,12 +233,11 @@ func TestWebhook_AmountMismatch_DoesNotMarkPaid(t *testing.T) {
 }
 
 // TestStore_MarkPaid_OnlyOnce_Concurrently proves that even if many webhooks
-// arrive at the same time, pending -> paid happens exactly once.
+// arrive at the same time, pending -> paid happens exactly once. (The same
+// property against PostgreSQL, where the callers are separate connections, is in
+// pg_store_test.go.)
 func TestStore_MarkPaid_OnlyOnce_Concurrently(t *testing.T) {
-	store, err := NewStore(filepath.Join(t.TempDir(), "payments.json"))
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
+	store := newMemPaymentStore()
 	seed(t, store, "ref_race", 10000, "ETB")
 
 	const goroutines = 50
@@ -282,13 +303,16 @@ func TestWebhook_LateFailure_DoesNotUnPay(t *testing.T) {
 	}
 }
 
-// Events that are not about payments (payouts, refunds, ...) must be
-// acknowledged with 200 so Chapa stops retrying them, and must change nothing.
+// Events we do not handle at all (refunds, ...) must be acknowledged with 200 so
+// Chapa stops retrying them, and must change nothing.
+//
+// Payout events no longer land here: they are reconciled against the payout
+// store now, which is covered in payout_webhook_test.go.
 func TestWebhook_NonPaymentEvent_Ignored(t *testing.T) {
 	app, store := newTestApp(t, fakeVerify(10000, "ETB"))
 	seed(t, store, "ref_abc123", 10000, "ETB")
 
-	body := []byte(`{"webhook_type":"payout","event":"payout.success","merchant_reference":"ref_abc123"}`)
+	body := []byte(`{"webhook_type":"refund","event":"refund.success","merchant_reference":"ref_abc123"}`)
 	rec := postWebhook(app, body, signPayload("test-secret", body))
 
 	if rec.Code != http.StatusOK {

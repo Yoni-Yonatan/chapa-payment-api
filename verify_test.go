@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"testing"
 )
 
@@ -186,10 +185,7 @@ func TestVerify_ChapaError_Returns502(t *testing.T) {
 // TestSetStatus_PaidIsFinal is the important safety property: once a payment is
 // paid, a late or out-of-order failure event must not un-pay it.
 func TestSetStatus_PaidIsFinal(t *testing.T) {
-	store, err := NewStore(filepath.Join(t.TempDir(), "payments.json"))
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
+	store := newTestPaymentStore(t)
 	seed(t, store, "ref_abc123", 10000, "ETB")
 
 	if changed, err := store.SetStatus("ref_abc123", StatusPaid); err != nil || !changed {
@@ -211,10 +207,7 @@ func TestSetStatus_PaidIsFinal(t *testing.T) {
 }
 
 func TestSetStatus_UnknownReference_Errors(t *testing.T) {
-	store, err := NewStore(filepath.Join(t.TempDir(), "payments.json"))
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
+	store := newTestPaymentStore(t)
 	if _, err := store.SetStatus("ref_nope", StatusPaid); err == nil {
 		t.Error("expected an error for an unknown reference")
 	}

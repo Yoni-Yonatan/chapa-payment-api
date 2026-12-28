@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,6 +16,109 @@ import (
 
 // chapaBaseURL is the Chapa API v2 base URL (from docs.chapa.global).
 const chapaBaseURL = "https://api.chapa.global/v2"
+
+// errTransfersDisabled is Chapa's answer when the payouts (transfers) product is
+// switched OFF for the whole business: HTTP 400 with
+//
+//	{"status":"error","message":"API transfers are disabled for this business",
+//	 "error":{"code":"INVALID_VALUE","details":null}}
+//
+// It is not a problem with the request we sent, and no amount of retrying or
+// reformatting will fix it - somebody has to enable API transfers on the Chapa
+// account. It is given its own value so the callers that talk to humans (the
+// payout handlers) can say so instead of passing Chapa's wording through, which
+// reads like a bad request.
+var errTransfersDisabled = errors.New("chapa: API transfers are disabled for this business")
+
+// isTransfersDisabledMessage reports whether a Chapa message is the
+// transfers-disabled one. The comparison is deliberately loose about wording: the
+// phrase has differed between API versions ("API transfers are disabled for this
+// business" in v2, "Transfer API isn't available now, please contact us" in v1)
+// and a curly apostrophe must not stop the match.
+func isTransfersDisabledMessage(message string) bool {
+	m := strings.ToLower(strings.TrimSpace(message))
+	m = strings.ReplaceAll(m, "\u2019", "'")
+
+	for _, phrase := range []string{
+		"transfers are disabled",
+		"transfers is disabled",
+		"transfer api isn't available",
+		"transfer api is not available",
+	} {
+		if strings.Contains(m, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// chapaAPIError is a non-2xx answer from Chapa whose body we could read.
+//
+// The status code is kept as a VALUE, not only formatted into the message, because
+// it is what tells a REFUSAL apart from an UNKNOWN:
+//
+//   - 4xx: Chapa answered and the answer was "no". It will not accept this payout,
+//     so the payout cannot exist and the record may be closed as failed;
+//   - 5xx: Chapa failed while handling the request. We do not know whether the
+//     payout was created, so the record has to stay pending.
+//
+// Error() reproduces the text callers already saw ("chapa error (HTTP 400): ..."),
+// so introducing the type changed no log line and no error body.
+type chapaAPIError struct {
+	statusCode int
+	message    string
+}
+
+func (e *chapaAPIError) Error() string {
+	return fmt.Sprintf("chapa error (HTTP %d): %s", e.statusCode, e.message)
+}
+
+// Unwrap exposes errTransfersDisabled for the one message that has its own
+// sentinel, so errors.Is(err, errTransfersDisabled) keeps working without a
+// separate return in do().
+func (e *chapaAPIError) Unwrap() error {
+	if isTransfersDisabledMessage(e.message) {
+		return errTransfersDisabled
+	}
+	return nil
+}
+
+// isDefiniteRejection reports whether Chapa REFUSED the request outright, which is
+// the only case in which a payout may be recorded as failed.
+//
+// Only a 4xx counts, and everything else stays "unknown" on purpose:
+//
+//   - a timeout or a connection error: we never saw an answer at all;
+//   - a 5xx: Chapa itself failed while handling the request;
+//   - a 2xx whose envelope says "error", or a body we could not read.
+//
+// In all of those the payout may well have been created, and writing "failed" over
+// it would hide money that actually left the account. Those records stay pending
+// until POST /payouts/{reference}/verify settles them.
+func isDefiniteRejection(err error) bool {
+	var apiErr *chapaAPIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.statusCode >= 400 && apiErr.statusCode < 500
+}
+
+// isPayoutNotFound reports Chapa's "there is no payout with this reference" answer
+// to verify. It has to be a 4xx that says so: any other rejection (an expired key,
+// a malformed reference) tells us nothing about whether the payout exists.
+func isPayoutNotFound(err error) bool {
+	var apiErr *chapaAPIError
+	if !errors.As(err, &apiErr) || !isDefiniteRejection(err) {
+		return false
+	}
+	return strings.Contains(strings.ToLower(apiErr.message), "not found")
+}
+
+// chapaTimeout bounds every call to Chapa, so a slow or unreachable Chapa server
+// can never hang our own server. It is a named constant because the payout
+// handlers reason about it: a payout row older than this cannot still have a create
+// request in flight.
+const chapaTimeout = 15 * time.Second
 
 // ChapaClient talks to Chapa. It uses a plain http.Client WITH a timeout,
 // so a slow or unreachable Chapa server can never hang our own server.
@@ -29,7 +133,7 @@ func NewChapaClient(secretKey string) *ChapaClient {
 	return &ChapaClient{
 		secretKey: secretKey,
 		baseURL:   chapaBaseURL,
-		http:      &http.Client{Timeout: 15 * time.Second},
+		http:      &http.Client{Timeout: chapaTimeout},
 	}
 }
 
@@ -194,7 +298,10 @@ func (c *ChapaClient) do(req *http.Request, out any) error {
 		if msg == "" {
 			msg = strings.TrimSpace(string(raw))
 		}
-		return fmt.Errorf("chapa error (HTTP %d): %s", resp.StatusCode, msg)
+		// Returned as a typed error so the CALLER can tell a refusal (4xx) from an
+		// unknown (5xx) by the status code instead of parsing this text. The text
+		// itself is unchanged, and Unwrap still exposes errTransfersDisabled.
+		return &chapaAPIError{statusCode: resp.StatusCode, message: msg}
 	}
 
 	// Top-level status describes the API OPERATION, not the payment.

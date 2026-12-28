@@ -27,7 +27,15 @@ func signPayload(secret string, body []byte) string {
 // We decode both sides to bytes and compare with hmac.Equal. That is a
 // constant-time comparison: it always takes the same amount of work, so an
 // attacker cannot learn the correct signature one byte at a time by timing us.
+//
+// An EMPTY secret rejects everything. HMAC with an empty key is something anyone
+// can compute, so accepting it would let anyone forge a webhook; the server also
+// refuses to start without a secret (see Config.validate), and this is the second
+// line of defence for the case where that check is bypassed.
 func validSignature(secret string, body []byte, received string) bool {
+	if secret == "" {
+		return false
+	}
 	if received == "" {
 		return false
 	}

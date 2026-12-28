@@ -1,0 +1,8 @@
+{
+  "amount": 1000,
+  "currency": "ETB",
+  "account_name": "Test User",
+  "account_number": "0123456789",
+  "bank_slug": "test",
+  "reference": "po_run_2"
+}

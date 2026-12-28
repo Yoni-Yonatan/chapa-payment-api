@@ -18,8 +18,39 @@ const maxBodyBytes = 1 << 20
 // application holds the shared pieces every handler needs.
 type application struct {
 	cfg   Config
-	store *Store
+	store PaymentStore
 	chapa *ChapaClient
+
+	// payouts is a separate store from payments. Money going out is reconciled
+	// differently from money coming in (a payout's amount must match exactly),
+	// so the two are kept apart rather than mixed into one table's worth of
+	// business.
+	payouts PayoutStore
+}
+
+// loadPayment fetches a payment and writes the HTTP reply itself when that is
+// not possible, so handlers stay short:
+//
+//	payment, ok := a.loadPayment(w, reference, "payment not found")
+//	if !ok { return }
+//
+// Two different failures are deliberately answered differently:
+//   - no such reference -> 404 with notFoundMessage, the same message as before;
+//   - the lookup itself failed (database down, query error) -> 500, because
+//     telling a caller "not found" when we simply could not look would be a lie
+//     about a payment that may well exist.
+func (a *application) loadPayment(w http.ResponseWriter, reference, notFoundMessage string) (Payment, bool) {
+	payment, err := a.store.Get(reference)
+	if errors.Is(err, errNotFound) {
+		writeError(w, http.StatusNotFound, notFoundMessage)
+		return Payment{}, false
+	}
+	if err != nil {
+		log.Printf("could not read payment %s: %s", reference, ScrubSecrets(err.Error()))
+		writeError(w, http.StatusInternalServerError, "could not read payment")
+		return Payment{}, false
+	}
+	return payment, true
 }
 
 // initializeRequest is the JSON body OUR POST /payments/initialize accepts.
@@ -128,9 +159,8 @@ func (a *application) handleInitialize(w http.ResponseWriter, r *http.Request) {
 func (a *application) handleGetPayment(w http.ResponseWriter, r *http.Request) {
 	reference := r.PathValue("reference")
 
-	payment, ok := a.store.Get(reference)
+	payment, ok := a.loadPayment(w, reference, "payment not found")
 	if !ok {
-		writeError(w, http.StatusNotFound, "payment not found")
 		return
 	}
 	writeJSON(w, http.StatusOK, payment)
@@ -159,9 +189,8 @@ type verifyResponse struct {
 func (a *application) handleVerifyPayment(w http.ResponseWriter, r *http.Request) {
 	reference := r.PathValue("reference")
 
-	payment, ok := a.store.Get(reference)
+	payment, ok := a.loadPayment(w, reference, "payment not found")
 	if !ok {
-		writeError(w, http.StatusNotFound, "payment not found")
 		return
 	}
 
@@ -203,7 +232,10 @@ func (a *application) handleVerifyPayment(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	updated, _ := a.store.Get(payment.Reference)
+	updated, ok := a.loadPayment(w, payment.Reference, "payment not found")
+	if !ok {
+		return
+	}
 	writeJSON(w, http.StatusOK, verifyResponse{
 		Payment:     updated,
 		ChapaStatus: verified.Status,

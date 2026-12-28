@@ -1,0 +1,22 @@
+-- 0002_payout_failure_reason.sql
+--
+-- Records WHY a payout failed.
+--
+-- Until now a failed payout carried no reason at all: the only trace was a log
+-- line, and the row itself said nothing beyond "failed". Chapa's own error text is
+-- now stored on the row as it arrived, for example
+--
+--   chapa error (HTTP 400): API transfers are disabled for this business
+--
+-- so somebody looking at the table months later can see what happened without
+-- searching the logs.
+--
+-- Only CERTAIN failures are recorded here: Chapa answered 4xx, or verify found no
+-- payout at Chapa for this reference. A payout that might exist stays 'pending'
+-- with an empty failure_reason on purpose - writing "failed" over a payout that
+-- actually left the account would hide money that moved.
+--
+-- NOT NULL with an empty default, so every existing row gets '' and no code has to
+-- handle a NULL. ADD COLUMN with a constant default does not rewrite the table.
+ALTER TABLE payouts
+    ADD COLUMN IF NOT EXISTS failure_reason text NOT NULL DEFAULT '';
